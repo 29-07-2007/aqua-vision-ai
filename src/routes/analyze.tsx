@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Upload,
@@ -50,6 +50,7 @@ import {
   listMethods,
   runAnalysis,
   uploadImage,
+  getAnalysis,
   type AnalysisResponse,
   type ModuleKey,
 } from "@/services/api";
@@ -57,6 +58,7 @@ import { generateReport } from "@/lib/report";
 import { toast } from "sonner";
 
 export const Route = createFileRoute("/analyze")({
+  validateSearch: (s: Record<string, unknown>) => ({ id: typeof s.id === "string" ? s.id : undefined }),
   head: () => ({
     meta: [
       { title: "Workbench — DeepSight Underwater AI" },
@@ -84,6 +86,7 @@ const LOADING_STEPS = [
 ];
 
 function AnalyzePage() {
+  const { id } = Route.useSearch();
   const [image, setImage] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
   const [module, setModule] = useState<ModuleKey>("annotation");
@@ -98,6 +101,24 @@ function AnalyzePage() {
   const [result, setResult] = useState<AnalysisResponse | null>(null);
   const [zoom, setZoom] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // Load a past analysis when navigated from /history with ?id=...
+  useEffect(() => {
+    if (!id) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await getAnalysis(id);
+        if (cancelled) return;
+        setResult(res);
+        setImage(res.originalImage);
+        setModule(res.module);
+      } catch (e) {
+        toast.error("Could not load analysis", { description: (e as Error).message });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [id]);
 
   // Re-seed method selections when module changes
   const onModuleChange = (k: ModuleKey) => {

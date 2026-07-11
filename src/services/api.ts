@@ -1,6 +1,44 @@
-// REST-style service layer. Currently mocked; swap fetch calls in for FastAPI later.
-// Endpoints mirror: POST /upload, /annotation, /segmentation, /classification, /enhancement
-//                   GET  /metrics, /report
+// REST-style service layer for the FastAPI backend.
+//
+// Endpoints (mounted under VITE_API_BASE_URL):
+//   POST /upload                        → { imageUrl }
+//   POST /analyze/{module}              → AnalysisResponse   (body: { imageUrl, methodIds[] })
+//   GET  /analyses                      → { items: AnalysisSummary[] }         (auth)
+//   GET  /analyses/{id}                 → AnalysisResponse                     (auth)
+//   DELETE /analyses/{id}               → { ok: true }                         (auth)
+//   GET  /admin/analyses                → { items: AnalysisSummary[] }         (admin)
+//   GET  /admin/users                   → { items: AdminUser[] }               (admin)
+//   GET  /health                        → { status: "ok", inferenceUrl }
+//
+// When VITE_API_BASE_URL is unset the layer falls back to a client-side mock so
+// the UI stays interactive in local previews.
+
+import { getFirebaseAuth } from "@/lib/firebase";
+
+const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, "") || "";
+export const apiConfigured = Boolean(API_BASE);
+export const inferenceUrl = (import.meta.env.VITE_INFERENCE_URL as string | undefined) ?? "";
+
+async function authHeader(): Promise<Record<string, string>> {
+  const auth = getFirebaseAuth();
+  const token = auth?.currentUser ? await auth.currentUser.getIdToken() : null;
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    ...(init.body && !(init.body instanceof FormData) ? { "Content-Type": "application/json" } : {}),
+    ...(await authHeader()),
+    ...((init.headers as Record<string, string>) ?? {}),
+  };
+  const res = await fetch(`${API_BASE}${path}`, { ...init, headers });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`${res.status} ${res.statusText}${text ? ` — ${text}` : ""}`);
+  }
+  return (await res.json()) as T;
+}
 
 export type ModuleKey = "annotation" | "segmentation" | "classification" | "enhancement";
 
@@ -31,12 +69,35 @@ export interface AnalysisMetrics {
 }
 
 export interface AnalysisResponse {
+  id?: string;
   module: ModuleKey;
   originalImage: string;
   methods: MethodOutput[];
   metrics: AnalysisMetrics[];
   perClass: { name: string; method1: number; method2: number; method3: number }[];
   convergence: { epoch: number; method1: number; method2: number; method3: number }[];
+  createdAt?: string;
+  userId?: string;
+}
+
+export interface AnalysisSummary {
+  id: string;
+  module: ModuleKey;
+  createdAt: string;
+  thumbnailUrl: string;
+  bestMethod: string;
+  bestF1: number;
+  userId?: string;
+  userEmail?: string;
+}
+
+export interface AdminUser {
+  uid: string;
+  email: string;
+  role: "admin" | "user";
+  createdAt: string;
+  lastLoginAt?: string;
+  analysisCount: number;
 }
 
 const METHOD_CATALOG: Record<ModuleKey, { id: string; name: string; version: string; description: string; advantages: string[]; limitations: string[] }[]> = {
@@ -70,6 +131,12 @@ function sleep(ms: number) { return new Promise((r) => setTimeout(r, ms)); }
 
 /** POST /upload — returns a data URL for the uploaded image */
 export async function uploadImage(file: File): Promise<string> {
+  if (apiConfigured) {
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await apiFetch<{ imageUrl: string }>("/upload", { method: "POST", body: fd });
+    return res.imageUrl;
+  }
   await sleep(200);
   return await new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -86,6 +153,21 @@ export async function runAnalysis(
   methodIds: [string, string, string],
   onProgress?: (step: number) => void,
 ): Promise<AnalysisResponse> {
+  if (apiConfigured) {
+    // Fire progress ticks in parallel with the real request so the loading UI still animates.
+    let step = 0;
+    const ticker = setInterval(() => { step = Math.min(step + 1, 4); onProgress?.(step); }, 500);
+    try {
+      const res = await apiFetch<AnalysisResponse>(`/analyze/${module}`, {
+        method: "POST",
+        body: JSON.stringify({ imageUrl: originalImage, methodIds }),
+      });
+      onProgress?.(5);
+      return res;
+    } finally {
+      clearInterval(ticker);
+    }
+  }
   const steps = 5;
   for (let i = 1; i <= steps; i++) {
     await sleep(600);
@@ -127,9 +209,46 @@ export async function runAnalysis(
     method2: +Math.min(0.95, 0.6 + i * 0.028 + Math.random() * 0.02).toFixed(3),
     method3: +Math.min(0.97, 0.65 + i * 0.026 + Math.random() * 0.02).toFixed(3),
   }));
-  return { module, originalImage, methods, metrics, perClass, convergence };
+  return { module, originalImage, methods, metrics, perClass, convergence, createdAt: new Date().toISOString() };
 }
 
 export function listMethods(module: ModuleKey) {
   return METHOD_CATALOG[module];
+}
+
+/** GET /analyses — current user's history */
+export async function listMyAnalyses(): Promise<AnalysisSummary[]> {
+  if (!apiConfigured) return [];
+  const res = await apiFetch<{ items: AnalysisSummary[] }>("/analyses");
+  return res.items;
+}
+
+/** GET /analyses/{id} */
+export async function getAnalysis(id: string): Promise<AnalysisResponse> {
+  return apiFetch<AnalysisResponse>(`/analyses/${encodeURIComponent(id)}`);
+}
+
+/** DELETE /analyses/{id} */
+export async function deleteAnalysis(id: string): Promise<void> {
+  await apiFetch<{ ok: boolean }>(`/analyses/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+/** GET /admin/analyses — admin only */
+export async function listAllAnalyses(): Promise<AnalysisSummary[]> {
+  if (!apiConfigured) return [];
+  const res = await apiFetch<{ items: AnalysisSummary[] }>("/admin/analyses");
+  return res.items;
+}
+
+/** GET /admin/users — admin only */
+export async function listUsers(): Promise<AdminUser[]> {
+  if (!apiConfigured) return [];
+  const res = await apiFetch<{ items: AdminUser[] }>("/admin/users");
+  return res.items;
+}
+
+/** GET /health */
+export async function getHealth(): Promise<{ status: string; inferenceUrl?: string }> {
+  if (!apiConfigured) return { status: "mock", inferenceUrl };
+  return apiFetch("/health");
 }
